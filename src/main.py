@@ -10,7 +10,7 @@ from src.baselines import (
 from src.config import (
     ACO_2OPT_PARAMS,
     ACO_PARAMS,
-    BENCHMARK_FILENAME,
+    #BENCHMARK_FILENAME,
     CSV_10_FILENAME,
     CSV_20_FILENAME,
     DATA_SOURCE,

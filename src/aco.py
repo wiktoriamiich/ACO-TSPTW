@@ -1,9 +1,12 @@
 from __future__ import annotations
+
 from typing import Any
 
 import numpy as np
+
 from src.instance import TSPTWInstance
 from src.local_search import two_opt
+
 
 class AntColonyOptimizer:
     """
@@ -15,8 +18,12 @@ class AntColonyOptimizer:
     Depot 0 nie jest jawnie zapisywany w trasie, ale jest używany jako punkt startu
     i końca podczas oceny rozwiązania.
 
-    Feromony są aktualizowane kierunkowo, dlatego algorytm obsługuje również
-    asymetryczne macierze odległości.
+    Wariant uwzględnia:
+    - klasyczny feromon,
+    - heurystykę odległościową,
+    - heurystykę czasową,
+    - kierunkowe odkładanie feromonu,
+    - opcjonalne, probabilistyczne 2-opt.
     """
 
     def __init__(
@@ -32,7 +39,10 @@ class AntColonyOptimizer:
         initial_pheromone: float = 1.0,
         elitist_weight: float = 2.0,
         use_2opt: bool = False,
+        local_search_probability: float = 0.0,
         two_opt_max_iterations: int = 50,
+        waiting_weight: float = 1.0,
+        lateness_weight: float = 1.0,
         min_pheromone: float = 1e-6,
         max_pheromone: float = 1e6,
         seed: int | None = None,
@@ -52,7 +62,11 @@ class AntColonyOptimizer:
         self.elitist_weight = elitist_weight
 
         self.use_2opt = use_2opt
+        self.local_search_probability = local_search_probability
         self.two_opt_max_iterations = two_opt_max_iterations
+
+        self.waiting_weight = waiting_weight
+        self.lateness_weight = lateness_weight
 
         self.min_pheromone = min_pheromone
         self.max_pheromone = max_pheromone
@@ -91,7 +105,7 @@ class AntColonyOptimizer:
             for _ant_id in range(self.n_ants):
                 route = self._construct_route()
 
-                if self.use_2opt:
+                if self._should_apply_local_search():
                     route = two_opt(
                         route=route,
                         instance=self.instance,
@@ -124,28 +138,40 @@ class AntColonyOptimizer:
             self.history["iteration_best_objective"].append(
                 iteration_best["objective"]
             )
-
             self.history["global_best_objective"].append(
                 self.best_evaluation["objective"]
             )
-
             self.history["mean_objective"].append(mean_objective)
-
             self.history["iteration_best_lateness"].append(
                 iteration_best["total_lateness"]
             )
-
             self.history["global_best_lateness"].append(
                 self.best_evaluation["total_lateness"]
             )
 
         return self.best_route, self.best_evaluation, self.history
 
-    def _reset_state(self) -> None:
+    def _should_apply_local_search(self) -> bool:
         """
-        Resetuje stan algorytmu przed uruchomieniem.
+        Decyduje, czy dla danej mrówki zastosować lokalne przeszukiwanie.
+
+        2-opt nie jest stosowany na sztywno dla każdej mrówki.
+        Dzięki temu algorytm zachowuje charakter mrówkowy, a 2-opt jest tylko
+        opcjonalnym mechanizmem wspomagającym.
         """
 
+        if not self.use_2opt:
+            return False
+
+        if self.local_search_probability <= 0.0:
+            return False
+
+        if self.local_search_probability >= 1.0:
+            return True
+
+        return self.rng.random() < self.local_search_probability
+
+    def _reset_state(self) -> None:
         n = self.instance.n_cities
 
         self.pheromone_matrix = np.full(
@@ -163,10 +189,6 @@ class AntColonyOptimizer:
             self.history[key] = []
 
     def _construct_route(self) -> list[int]:
-        """
-        Buduje jedną pełną trasę dla pojedynczej mrówki.
-        """
-
         unvisited = set(range(1, self.instance.n_cities))
         route = []
 
@@ -207,10 +229,10 @@ class AntColonyOptimizer:
         """
         Oblicza prawdopodobieństwa wyboru kolejnego miasta.
 
-        Wykorzystywane są trzy składniki:
-        - poziom feromonu,
-        - odwrotność odległości,
-        - atrakcyjność czasowa związana z oknami czasowymi.
+        Prawdopodobieństwo zależy od:
+        - feromonu,
+        - odwrotności odległości,
+        - atrakcyjności czasowej.
         """
 
         desirabilities = []
@@ -241,9 +263,7 @@ class AntColonyOptimizer:
         if total <= 0 or not np.isfinite(total):
             return np.full(len(candidates), 1.0 / len(candidates))
 
-        probabilities = desirabilities_array / total
-
-        return probabilities
+        return desirabilities_array / total
 
     def _time_attractiveness(
         self,
@@ -255,30 +275,34 @@ class AntColonyOptimizer:
         Oblicza atrakcyjność czasową kandydata.
 
         Im większe oczekiwanie lub spóźnienie, tym mniejsza atrakcyjność.
-        Spóźnienie jest ważone przez penalty_lambda z instancji problemu.
         """
 
-        city = self.instance.cities[candidate_city]
+        waiting_time, lateness, _service_start_time = self._calculate_time_effects(
+            current_city=current_city,
+            next_city=candidate_city,
+            current_time=current_time,
+        )
 
-        travel_time = self.instance.distance_matrix[current_city, candidate_city]
-        arrival_time = current_time + travel_time
-
-        waiting_time = max(0.0, city.earliest - arrival_time)
-        service_start_time = arrival_time + waiting_time
-        lateness = max(0.0, service_start_time - city.latest)
-
-        time_penalty = waiting_time + self.instance.penalty_lambda * lateness
+        time_penalty = (
+            self.waiting_weight * waiting_time
+            + self.instance.penalty_lambda * self.lateness_weight * lateness
+        )
 
         return 1.0 / (1.0 + time_penalty)
 
-    def _calculate_next_time(
+    def _calculate_time_effects(
         self,
         current_city: int,
         next_city: int,
         current_time: float,
-    ) -> float:
+    ) -> tuple[float, float, float]:
         """
-        Aktualizuje czas po przejściu do kolejnego miasta.
+        Liczy efekty czasowe przejścia current_city -> next_city.
+
+        Zwraca:
+            waiting_time,
+            lateness,
+            service_start_time
         """
 
         city = self.instance.cities[next_city]
@@ -288,6 +312,23 @@ class AntColonyOptimizer:
 
         waiting_time = max(0.0, city.earliest - arrival_time)
         service_start_time = arrival_time + waiting_time
+        lateness = max(0.0, service_start_time - city.latest)
+
+        return waiting_time, lateness, service_start_time
+
+    def _calculate_next_time(
+        self,
+        current_city: int,
+        next_city: int,
+        current_time: float,
+    ) -> float:
+        city = self.instance.cities[next_city]
+
+        _waiting_time, _lateness, service_start_time = self._calculate_time_effects(
+            current_city=current_city,
+            next_city=next_city,
+            current_time=current_time,
+        )
 
         return service_start_time + city.service_time
 
@@ -296,10 +337,6 @@ class AntColonyOptimizer:
         route: list[int],
         evaluation: dict[str, Any],
     ) -> None:
-        """
-        Aktualizuje najlepsze globalnie znalezione rozwiązanie.
-        """
-
         if self.best_evaluation is None:
             self.best_route = route.copy()
             self.best_evaluation = evaluation
@@ -315,12 +352,11 @@ class AntColonyOptimizer:
         evaluations: list[dict[str, Any]],
     ) -> None:
         """
-        Aktualizuje macierz feromonów.
+        Aktualizuje feromony.
 
-        Etapy:
-        1. Parowanie feromonów.
-        2. Odkładanie feromonu przez wszystkie mrówki.
-        3. Dodatkowe elitarne wzmocnienie najlepszej globalnej trasy.
+        Feromon jest odkładany kierunkowo i zależy od:
+        - jakości całej trasy,
+        - lokalnej jakości czasowej danej krawędzi.
         """
 
         self._evaporate_pheromones()
@@ -349,10 +385,6 @@ class AntColonyOptimizer:
         np.fill_diagonal(self.pheromone_matrix, 0.0)
 
     def _evaporate_pheromones(self) -> None:
-        """
-        Wykonuje parowanie feromonów.
-        """
-
         self.pheromone_matrix *= 1.0 - self.rho
 
     def _deposit_pheromone(
@@ -362,21 +394,49 @@ class AntColonyOptimizer:
         multiplier: float = 1.0,
     ) -> None:
         """
-        Odkłada feromon na krawędziach danej trasy.
+        Odkłada feromon na krawędziach trasy.
 
-        Im mniejsza wartość funkcji celu, tym większa ilość feromonu.
+        Depozyt feromonu nie jest jednakowy dla każdej krawędzi.
+        Składa się z:
+        - jakości całej trasy,
+        - jakości czasowej konkretnego przejścia.
 
-        Feromon odkładany jest kierunkowo: city_a -> city_b.
-        Dzięki temu algorytm obsługuje także asymetryczne instancje TSPTW,
-        gdzie koszt przejścia i -> j może być inny niż j -> i.
+        Dzięki temu krawędzie prowadzące do dużych spóźnień dostają mniej feromonu.
         """
 
-        deposit = multiplier * self.q / (objective + 1e-10)
+        global_quality = multiplier * self.q / (objective + 1e-10)
 
         full_route = [0] + route + [0]
+
+        current_time = 0.0
 
         for i in range(len(full_route) - 1):
             city_a = full_route[i]
             city_b = full_route[i + 1]
+
+            if city_b == 0:
+                local_time_quality = 1.0
+                travel_time = self.instance.distance_matrix[city_a, city_b]
+                current_time += travel_time
+            else:
+                waiting_time, lateness, service_start_time = self._calculate_time_effects(
+                    current_city=city_a,
+                    next_city=city_b,
+                    current_time=current_time,
+                )
+
+                local_time_penalty = (
+                    self.waiting_weight * waiting_time
+                    + self.instance.penalty_lambda
+                    * self.lateness_weight
+                    * lateness
+                )
+
+                local_time_quality = 1.0 / (1.0 + local_time_penalty)
+
+                city = self.instance.cities[city_b]
+                current_time = service_start_time + city.service_time
+
+            deposit = global_quality * local_time_quality
 
             self.pheromone_matrix[city_a, city_b] += deposit

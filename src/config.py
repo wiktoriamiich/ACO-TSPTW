@@ -34,6 +34,9 @@ ACO_PARAMS = {
     "initial_pheromone": 1.0,
     "elitist_weight": 2.0,
     "use_2opt": False,
+    "local_search_probability": 0.0,
+    "waiting_weight": 1.0,
+    "lateness_weight": 1.0,
     "seed": 42,
 }
 
@@ -50,6 +53,9 @@ ACO_2OPT_PARAMS = {
     "initial_pheromone": 1.0,
     "elitist_weight": 2.0,
     "use_2opt": True,
-    "two_opt_max_iterations": 50,
+    "local_search_probability": 0.15,
+    "two_opt_max_iterations": 30,
+    "waiting_weight": 1.0,
+    "lateness_weight": 1.0,
     "seed": 42,
 }
